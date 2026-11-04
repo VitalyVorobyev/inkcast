@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PocketBook Screen</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='2' width='20' height='28' rx='3' fill='%23222'/%3E%3Crect x='9' y='5' width='14' height='19' fill='%23eee'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <h1>PocketBook Screen</h1>
+    </div>
+    <div class="status" id="status" data-state="offline">
+      <span class="dot"></span><span id="status-text">Connecting…</span>
+    </div>
+    <div class="bar-actions">
+      <label class="inline">Orientation
+        <select id="orientation" title="Device orientation">
+          <option value="0">Portrait</option>
+          <option value="2">Landscape</option>
+          <option value="3">Portrait 180°</option>
+          <option value="1">Landscape 270°</option>
+        </select>
+      </label>
+      <button id="btn-refresh" title="Full flashing refresh to remove ghosting">Full refresh</button>
+      <button id="btn-clear" class="danger" title="Clear device and canvas to white">Clear</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <nav class="tools" aria-label="Tools">
+      <button class="tool active" data-tool="pen" title="Pen (P)">
+        <svg viewBox="0 0 24 24"><path d="M3 21l3.5-1 11-11-2.5-2.5-11 11L3 21zM15.5 5l2.5 2.5 1.5-1.5a1.4 1.4 0 000-2l-.5-.5a1.4 1.4 0 00-2 0L15.5 5z"/></svg>
+        <span>Pen</span>
+      </button>
+      <button class="tool" data-tool="eraser" title="Eraser (E)">
+        <svg viewBox="0 0 24 24"><path d="M15 3l6 6-10 10H5l-2-2 12-14zm-8.5 14h3.7l2-2-3.7-3.7-3 3.4 1 2.3z"/></svg>
+        <span>Eraser</span>
+      </button>
+      <button class="tool" data-tool="line" title="Line (L)">
+        <svg viewBox="0 0 24 24"><path d="M4 20L20 4" stroke-width="2.4" stroke="currentColor" fill="none" stroke-linecap="round"/></svg>
+        <span>Line</span>
+      </button>
+      <button class="tool" data-tool="rect" title="Rectangle (R)">
+        <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1" stroke-width="2.2" stroke="currentColor" fill="none"/></svg>
+        <span>Rect</span>
+      </button>
+      <button class="tool" data-tool="text" title="Text (T)">
+        <svg viewBox="0 0 24 24"><path d="M5 5h14v3h-2V7h-4v11h2v2H9v-2h2V7H7v1H5z"/></svg>
+        <span>Text</span>
+      </button>
+      <hr>
+      <button class="tool-action" id="btn-undo" title="Undo (Ctrl/⌘+Z)">
+        <svg viewBox="0 0 24 24"><path d="M9 5L3 11l6 6v-4h6a4 4 0 010 8h-2v2h2a6 6 0 000-12H9V5z"/></svg>
+        <span>Undo</span>
+      </button>
+    </nav>
+
+    <section class="stage" id="stage">
+      <div class="device" id="device">
+        <canvas id="canvas" width="825" height="1200"></canvas>
+        <canvas id="overlay" width="825" height="1200"></canvas>
+        <img id="preview" alt="" hidden>
+        <div class="touches" id="touches"></div>
+        <textarea id="text-input" hidden spellcheck="false" placeholder="Type, then Enter"></textarea>
+      </div>
+      <div class="drop-hint" id="drop-hint">Drop an image to show it on the device</div>
+      <p class="stage-meta" id="stage-meta"></p>
+    </section>
+
+    <aside class="panel">
+      <section>
+        <h2>Brush</h2>
+        <div class="swatches" id="swatches" role="radiogroup" aria-label="Ink">
+          <button class="swatch active" data-color="#000000" title="Black" style="--c:#000"></button>
+          <button class="swatch" data-color="#555555" title="Dark gray" style="--c:#555"></button>
+          <button class="swatch" data-color="#aaaaaa" title="Light gray" style="--c:#aaa"></button>
+          <button class="swatch" data-color="#ffffff" title="White" style="--c:#fff"></button>
+        </div>
+        <label>Size <output id="size-out">4</output>
+          <input type="range" id="size" min="1" max="60" value="4">
+        </label>
+        <label>Text size <output id="font-out">48</output>
+          <input type="range" id="font" min="12" max="200" value="48">
+        </label>
+        <label class="check"><input type="checkbox" id="fill"> Filled shapes</label>
+      </section>
+
+      <section>
+        <h2>Live</h2>
+        <label class="check"><input type="checkbox" id="live" checked> Push strokes while drawing</label>
+        <label class="check"><input type="checkbox" id="touch-draw"> Draw with the device’s touchscreen</label>
+        <button id="btn-sync" class="wide" title="Send the whole canvas (only changed area is transmitted)">Push canvas</button>
+        <button id="btn-pull" class="wide subtle" title="Replace canvas with what the device shows">Pull from device</button>
+      </section>
+
+      <section>
+        <h2>Image</h2>
+        <div class="file-row">
+          <input type="file" id="file" accept="image/*">
+        </div>
+        <div class="grid2">
+          <label>Fit
+            <select id="fit">
+              <option value="contain">Contain</option>
+              <option value="cover">Cover</option>
+              <option value="stretch">Stretch</option>
+              <option value="center">Center</option>
+            </select>
+          </label>
+          <label>Rotate
+            <select id="rotate">
+              <option value="auto">Auto</option>
+              <option value="0">0°</option>
+              <option value="90">90°</option>
+              <option value="180">180°</option>
+              <option value="270">270°</option>
+            </select>
+          </label>
+          <label>Dither
+            <select id="dither">
+              <option value="floyd">Floyd–Steinberg</option>
+              <option value="atkinson">Atkinson</option>
+              <option value="ordered">Ordered</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <label>Levels
+            <select id="levels">
+              <option value="16">16 grays</option>
+              <option value="4">4 grays</option>
+              <option value="2">Black/white</option>
+            </select>
+          </label>
+          <label>Refresh
+            <select id="update">
+              <option value="full">Full</option>
+              <option value="partial">Partial</option>
+              <option value="fast">Fast</option>
+              <option value="a2">A2</option>
+            </select>
+          </label>
+          <label>Background
+            <select id="background">
+              <option value="255">White</option>
+              <option value="0">Black</option>
+            </select>
+          </label>
+        </div>
+        <label>Contrast <output id="contrast-out">1.00</output>
+          <input type="range" id="contrast" min="0.5" max="2" step="0.05" value="1">
+        </label>
+        <label>Brightness <output id="brightness-out">0.00</output>
+          <input type="range" id="brightness" min="-0.5" max="0.5" step="0.02" value="0">
+        </label>
+        <label>Gamma <output id="gamma-out">1.00</output>
+          <input type="range" id="gamma" min="0.4" max="2.5" step="0.05" value="1">
+        </label>
+        <label class="check"><input type="checkbox" id="invert"> Invert</label>
+        <div class="row">
+          <button id="btn-preview" class="subtle" disabled>Preview</button>
+          <button id="btn-show" class="primary" disabled>Show on device</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>Device</h2>
+        <div class="mirror">
+          <img id="mirror" alt="What the device currently shows">
+        </div>
+        <ol class="log" id="log" aria-live="polite"></ol>
+      </section>
+    </aside>
+  </main>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

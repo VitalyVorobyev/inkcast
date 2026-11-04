@@ -1,0 +1,30 @@
+[package]
+name = "pb-host"
+description = "Drive a PocketBook e-ink screen from the host: library, CLI and web UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pb_host"
+
+[[bin]]
+name = "pb"
+path = "src/main.rs"
+
+[dependencies]
+pb-protocol = { workspace = true }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+image = "0.25"
+mime_guess = "2"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

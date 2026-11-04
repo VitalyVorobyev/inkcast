@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/pb-protocol", "crates/pb-host", "crates/pb-agent", "xtask"]
+# The agent only makes sense on the device; build it with `cargo xtask agent`.
+default-members = ["crates/pb-protocol", "crates/pb-host"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/VitalyVorobyev/inkcast"
+
+[workspace.dependencies]
+pb-protocol = { path = "crates/pb-protocol" }
+miniz_oxide = "0.9"
+
+[profile.release]
+strip = true
+lto = "thin"
