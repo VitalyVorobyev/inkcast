@@ -3,8 +3,12 @@
 # (CDC-ECM gadget) can be enabled on this PocketBook. Read-only: it changes nothing.
 # Install with `cargo xtask probe`, run from Applications, then `cargo xtask log`.
 
-OUT="$(dirname "$0")/usbnet-probe.log"
+# Write next to the app on user storage (fixed path: $0 may be relative or a symlink).
+OUT=/mnt/ext1/applications/usbnet-probe.log
+[ -d /mnt/ext1/applications ] || OUT="$(dirname "$0")/usbnet-probe.log"
+dialog 1 "" "USB probe running, please wait…" "" & DPID=$!
 exec >"$OUT" 2>&1
+echo "script: $0"
 
 section() { echo; echo "=== $1 ==="; }
 
@@ -49,6 +53,7 @@ grep -rlE 'g_file_storage|g_mass_storage|mass_storage|g_ether|usb_gadget' /ebrma
 section "done"
 echo "ok"
 sync
+kill $DPID 2>/dev/null
 dialog 1 "" "USB probe finished. Connect USB (PC link) and run: cargo xtask log" "OK" &
 sleep 4
 kill $! 2>/dev/null

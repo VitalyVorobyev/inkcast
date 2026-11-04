@@ -14,6 +14,7 @@ path = "src/main.rs"
 pb-protocol = { workspace = true }
 inkview = { version = "0.3", default-features = false }
 libc = "0.2"
+miniz_oxide = { workspace = true }
 
 [features]
 # Pick the SDK matching the device firmware (build with --no-default-features --features sdk-6-8 etc).

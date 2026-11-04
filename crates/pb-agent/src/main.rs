@@ -6,6 +6,7 @@
 //!   blits pixels into the canvas and triggers e-ink refreshes.
 //! - Network threads (see [`net`]): TCP server, per-connection reader, UDP beacon.
 
+mod diag;
 mod log;
 mod net;
 
@@ -44,6 +45,7 @@ struct State {
     addrs: Vec<Ipv4Addr>,
     ticks: u64,
     last_battery: i32,
+    diag_shown: u8,
 }
 
 #[derive(Default)]
@@ -234,6 +236,17 @@ fn draw_status(st: &State) {
             y += 50;
         }
 
+        let diag = match st.diag_shown {
+            1 => "Diagnostics: running…",
+            2 => "Diagnostics: done",
+            _ => "",
+        };
+        if !diag.is_empty() {
+            iv.SetFont(small, bindings::BLACK as c_int);
+            let s = CString::new(diag).unwrap();
+            iv.DrawTextRect(0, y + 30, w, 34, s.as_ptr(), bindings::ALIGN_CENTER as c_int);
+        }
+
         iv.SetFont(small, bindings::DGRAY as c_int);
         let hints = [
             "On your Mac:  pb show picture.png",
@@ -364,6 +377,11 @@ extern "C" fn tick() {
             }
             apply_updates(&dirty);
             flush_acks(&mut acks);
+            let diag = diag::STATE.load(std::sync::atomic::Ordering::Relaxed);
+            if diag != st.diag_shown {
+                st.diag_shown = diag;
+                status_changed = true;
+            }
             if status_changed && !st.host_drew {
                 draw_status(st);
             }
@@ -439,6 +457,7 @@ fn key_code(k: Key) -> u16 {
 fn main() {
     log::init();
     log!("pbscreen {AGENT_VERSION} starting");
+    std::thread::Builder::new().name("pb-diag".into()).spawn(diag::run).ok();
     let iv: &'static Inkview = Box::leak(Box::new(inkview::load()));
     let _ = IV.set(iv);
 
@@ -462,6 +481,7 @@ fn main() {
                     addrs: net::interfaces().into_iter().map(|(a, _)| a).collect(),
                     ticks: 0,
                     last_battery: -1,
+                    diag_shown: 0,
                 };
                 reset_geometry(&mut st);
                 let info = device_info(&st);

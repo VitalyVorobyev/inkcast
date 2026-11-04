@@ -1219,6 +1219,7 @@ version = "0.1.0"
 dependencies = [
  "inkview",
  "libc",
+ "miniz_oxide 0.9.1",
  "pb-protocol",
 ]
 

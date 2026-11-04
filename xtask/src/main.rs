@@ -198,7 +198,7 @@ fn deploy(volume: Option<String>) -> Result<()> {
 
 fn show_log(volume: Option<String>) -> Result<()> {
     let vol = find_volume(volume)?;
-    for name in ["pbscreen.log", "usbnet-probe.log"] {
+    for name in ["pbscreen.log", "pbscreen-diag.log", "usbnet-probe.log"] {
         let p = vol.join("applications").join(name);
         if let Ok(s) = std::fs::read_to_string(&p) {
             println!("==> {} <==\n{s}", p.display());
