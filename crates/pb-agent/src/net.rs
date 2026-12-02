@@ -1,8 +1,9 @@
 //! Network side of the agent: TCP server for the host, UDP discovery beacon.
 //! Runs on background threads and talks to the UI thread through a channel.
 
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
@@ -22,13 +23,16 @@ pub enum UiCmd {
     Ping(u32),
     SendInfo,
     Quit,
-    HostConnected(SocketAddr),
-    HostDisconnected,
+}
+
+pub enum UiEvent {
+    Command { connection: u64, cmd: UiCmd },
     Addresses(Vec<Ipv4Addr>),
 }
 
 struct Conn {
     id: u64,
+    peer: SocketAddr,
     stream: TcpStream,
 }
 
@@ -39,9 +43,17 @@ pub static INFO: Mutex<Option<DeviceInfo>> = Mutex::new(None);
 
 /// Send a message to the connected host, if any. Drops the connection on error.
 pub fn send(msg: &DeviceMsg) {
+    send_to(None, msg);
+}
+
+/// Scope replies to the connection whose command triggered them.
+pub fn send_to(connection: Option<u64>, msg: &DeviceMsg) {
     let bytes = msg.encode();
     let mut g = CONN.lock().unwrap();
     if let Some(c) = g.as_mut() {
+        if connection.is_some_and(|id| id != c.id) {
+            return;
+        }
         if let Err(e) = c.stream.write_all(&bytes) {
             log!("send to host failed: {e}");
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
@@ -50,17 +62,40 @@ pub fn send(msg: &DeviceMsg) {
     }
 }
 
-pub fn host_connected() -> bool {
-    CONN.lock().unwrap().is_some()
+pub fn current_connection() -> Option<(u64, SocketAddr)> {
+    CONN.lock().unwrap().as_ref().map(|c| (c.id, c.peer))
 }
 
-pub fn start(tx: Sender<UiCmd>) {
+fn configured_host(path: &Path) -> io::Result<Option<Ipv4Addr>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let ip = text.trim().parse::<Ipv4Addr>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "expected one host IPv4 address"))?;
+            if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a unicast host IP"));
+            }
+            Ok(Some(ip))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn start(tx: Sender<UiEvent>) {
+    let path = crate::log::log_path().with_file_name("pbscreen-host.txt");
+    let host = match configured_host(&path) {
+        Ok(host) => host,
+        Err(e) => {
+            log!("network listener disabled: {}: {e}", path.display());
+            return;
+        }
+    };
     let tx2 = tx.clone();
-    std::thread::Builder::new().name("pb-listen".into()).spawn(move || listen(tx2)).unwrap();
-    std::thread::Builder::new().name("pb-beacon".into()).spawn(move || beacon(tx)).unwrap();
+    std::thread::Builder::new().name("pb-listen".into()).spawn(move || listen(tx2, host)).unwrap();
+    std::thread::Builder::new().name("pb-beacon".into()).spawn(move || beacon(tx, host)).unwrap();
 }
 
-fn listen(tx: Sender<UiCmd>) {
+fn listen(tx: Sender<UiEvent>, host: Option<Ipv4Addr>) {
     let listener = loop {
         match TcpListener::bind((Ipv4Addr::UNSPECIFIED, TCP_PORT)) {
             Ok(l) => break l,
@@ -70,7 +105,10 @@ fn listen(tx: Sender<UiCmd>) {
             }
         }
     };
-    log!("listening on :{TCP_PORT}");
+    match host {
+        Some(ip) => log!("listening on :{TCP_PORT} for host {ip}"),
+        None => log!("listening on :{TCP_PORT} without a configured host IP"),
+    }
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -79,42 +117,49 @@ fn listen(tx: Sender<UiCmd>) {
                 continue;
             }
         };
-        let peer = stream.peer_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-        log!("host connected from {peer}");
+        let Ok(peer) = stream.peer_addr() else { continue };
+        if host.is_some_and(|ip| peer.ip() != ip) {
+            log!("rejected host {peer}: does not match configured host IP");
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let Ok(writer) = stream.try_clone() else { continue };
         let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         {
-            // A new host replaces the previous one.
             let mut g = CONN.lock().unwrap();
+            if g.as_ref().is_some_and(|c| c.peer.ip() != peer.ip()) {
+                log!("rejected host {peer}: another host is connected");
+                continue;
+            }
+            // A reconnect from the same host can replace a half-open connection.
             if let Some(old) = g.take() {
                 let _ = old.stream.shutdown(std::net::Shutdown::Both);
             }
-            *g = Some(Conn { id, stream: writer });
+            *g = Some(Conn { id, peer, stream: writer });
         }
-        if let Some(info) = INFO.lock().unwrap().clone() {
-            send(&DeviceMsg::Info(info));
+        log!("host connected from {peer}");
+        let info = INFO.lock().unwrap().clone();
+        if let Some(info) = info {
+            send_to(Some(id), &DeviceMsg::Info(info));
         }
-        let _ = tx.send(UiCmd::HostConnected(peer));
         let tx = tx.clone();
         std::thread::Builder::new()
             .name("pb-conn".into())
             .spawn(move || {
-                read_loop(stream, &tx);
+                read_loop(stream, id, &tx);
                 let mut g = CONN.lock().unwrap();
                 if g.as_ref().is_some_and(|c| c.id == id) {
                     *g = None;
-                    drop(g);
-                    let _ = tx.send(UiCmd::HostDisconnected);
                 }
+                drop(g);
                 log!("host {peer} disconnected");
             })
             .unwrap();
     }
 }
 
-fn read_loop(stream: TcpStream, tx: &Sender<UiCmd>) {
+fn read_loop(stream: TcpStream, connection: u64, tx: &Sender<UiEvent>) {
     let mut rd = BufReader::with_capacity(256 << 10, stream);
     loop {
         let msg = match HostMsg::read_from(&mut rd) {
@@ -148,7 +193,7 @@ fn read_loop(stream: TcpStream, tx: &Sender<UiCmd>) {
             HostMsg::GetInfo => UiCmd::SendInfo,
             HostMsg::Quit => UiCmd::Quit,
         };
-        if tx.send(cmd).is_err() {
+        if tx.send(UiEvent::Command { connection, cmd }).is_err() {
             return;
         }
     }
@@ -194,7 +239,7 @@ pub fn interfaces() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
     out
 }
 
-fn beacon(tx: Sender<UiCmd>) {
+fn beacon(tx: Sender<UiEvent>, host: Option<Ipv4Addr>) {
     let sock = loop {
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
             Ok(s) => break s,
@@ -211,20 +256,46 @@ fn beacon(tx: Sender<UiCmd>) {
         let addrs: Vec<Ipv4Addr> = ifs.iter().map(|(a, _)| *a).collect();
         if addrs != last {
             log!("addresses: {addrs:?}");
-            let _ = tx.send(UiCmd::Addresses(addrs.clone()));
+            let _ = tx.send(UiEvent::Addresses(addrs.clone()));
             last = addrs;
         }
-        if !host_connected() {
+        if current_connection().is_none() {
             let model = INFO.lock().unwrap().as_ref().map(|i| i.model.clone()).unwrap_or_default();
             let msg = make_beacon(TCP_PORT, &model);
-            let mut targets: Vec<Ipv4Addr> = ifs.iter().filter_map(|(_, b)| *b).collect();
-            targets.push(Ipv4Addr::BROADCAST);
-            targets.sort();
-            targets.dedup();
-            for t in targets {
-                let _ = sock.send_to(&msg, (t, DISCOVERY_PORT));
+            if let Some(ip) = host {
+                let _ = sock.send_to(&msg, (ip, DISCOVERY_PORT));
+            } else {
+                let mut targets: Vec<Ipv4Addr> = ifs.iter().filter_map(|(_, b)| *b).collect();
+                targets.push(Ipv4Addr::BROADCAST);
+                targets.sort();
+                targets.dedup();
+                for t in targets {
+                    let _ = sock.send_to(&msg, (t, DISCOVERY_PORT));
+                }
             }
         }
         std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn a_reply_from_an_old_connection_is_not_sent_to_its_replacement() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut host = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, peer) = listener.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        *CONN.lock().unwrap() = Some(Conn { id: 2, peer, stream });
+
+        send_to(Some(1), &DeviceMsg::Pong { nonce: 10 });
+        send_to(Some(2), &DeviceMsg::Pong { nonce: 20 });
+        let mut reply = vec![0; DeviceMsg::Pong { nonce: 20 }.encode().len()];
+        host.read_exact(&mut reply).unwrap();
+        *CONN.lock().unwrap() = None;
+        assert!(matches!(DeviceMsg::read_from(&mut reply.as_slice()), Ok(DeviceMsg::Pong { nonce: 20 })));
     }
 }
