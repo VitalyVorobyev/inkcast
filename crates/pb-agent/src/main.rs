@@ -19,14 +19,14 @@ use std::time::Instant;
 use inkview::bindings::{self, Inkview};
 use inkview::event::Key;
 use inkview::Event;
-use net::UiCmd;
+use net::{UiCmd, UiEvent};
 use pb_protocol::{DeviceInfo, DeviceMsg, KeyKind, TouchKind, Update, TCP_PORT};
 
 const TICK_MS: c_int = 20;
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static IV: OnceLock<&'static Inkview> = OnceLock::new();
-static RX: Mutex<Option<Receiver<UiCmd>>> = Mutex::new(None);
+static RX: Mutex<Option<Receiver<UiEvent>>> = Mutex::new(None);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn iv() -> &'static Inkview {
@@ -89,6 +89,33 @@ struct Canvas {
     addr: *mut u8,
 }
 
+impl Canvas {
+    fn write_gray_row(&mut self, x: i32, y: i32, src: &[u8]) {
+        if y >= self.height || x >= self.width {
+            return;
+        }
+        let n = src.len().min((self.width - x) as usize);
+        unsafe {
+            let row = self.addr.add(y as usize * self.stride + x as usize * self.bpp);
+            if self.bpp == 1 {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), row, n);
+            } else {
+                for (i, &gray) in src[..n].iter().enumerate() {
+                    std::ptr::write_bytes(row.add(i * self.bpp), gray, self.bpp);
+                }
+            }
+        }
+    }
+
+    fn repaint(&mut self, shadow: &[u8], width: i32) {
+        if width > 0 {
+            for (y, row) in shadow.chunks_exact(width as usize).take(self.height.max(0) as usize).enumerate() {
+                self.write_gray_row(0, y as i32, row);
+            }
+        }
+    }
+}
+
 fn canvas() -> Option<Canvas> {
     let iv = iv();
     unsafe {
@@ -131,10 +158,10 @@ fn device_info(st: &State) -> DeviceInfo {
     }
 }
 
-fn publish_info(st: &State) {
+fn publish_info(st: &State, connection: Option<u64>) {
     let info = device_info(st);
     *net::INFO.lock().unwrap() = Some(info.clone());
-    net::send(&DeviceMsg::Info(info));
+    net::send_to(connection, &DeviceMsg::Info(info));
 }
 
 /// Re-read screen geometry (after start or orientation change) and reset the shadow.
@@ -158,40 +185,23 @@ fn blit(st: &mut State, x: i32, y: i32, w: i32, h: i32, gray: &[u8]) -> Option<R
         return None;
     }
     let cw = (x1 - x0) as usize;
-    let c = canvas();
+    let mut c = canvas();
     for yy in y0..y1 {
         let src_off = ((yy - y) * w + (x0 - x)) as usize;
         let src = &gray[src_off..src_off + cw];
         let sh_off = (yy * st.width + x0) as usize;
         st.shadow[sh_off..sh_off + cw].copy_from_slice(src);
-        if let Some(c) = &c {
-            if yy >= c.height || x0 >= c.width {
-                continue;
-            }
-            let n = cw.min((c.width - x0) as usize);
-            unsafe {
-                let row = c.addr.add(yy as usize * c.stride + x0 as usize * c.bpp);
-                if c.bpp == 1 {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), row, n);
-                } else {
-                    for (i, &g) in src[..n].iter().enumerate() {
-                        let p = row.add(i * c.bpp);
-                        for b in 0..c.bpp {
-                            *p.add(b) = g;
-                        }
-                    }
-                }
-            }
+        if let Some(c) = &mut c {
+            c.write_gray_row(x0, yy, src);
         }
     }
     Some(Rect { x0, y0, x1, y1 })
 }
 
-fn repaint_shadow(st: &mut State) {
-    let (w, h) = (st.width, st.height);
-    let shadow = std::mem::take(&mut st.shadow);
-    blit(st, 0, 0, w, h, &shadow);
-    st.shadow = shadow;
+fn repaint_shadow(st: &State) {
+    if let Some(mut c) = canvas() {
+        c.repaint(&st.shadow, st.width);
+    }
 }
 
 fn draw_status(st: &State) {
@@ -319,18 +329,31 @@ extern "C" fn tick() {
         let mut st_guard = STATE.lock().unwrap();
         if let (Some(rx), Some(st)) = (rx_guard.as_ref(), st_guard.as_mut()) {
             let mut dirty = Dirty::default();
-            let mut acks: Vec<(u32, Instant)> = Vec::new();
-            let mut status_changed = false;
+            let mut acks = Vec::new();
+            let host = net::current_connection().map(|(_, peer)| peer);
+            let mut status_changed = st.host != host;
+            st.host = host;
             let budget = Instant::now();
             while budget.elapsed().as_millis() < 200 {
-                let Ok(cmd) = rx.try_recv() else { break };
+                let Ok(event) = rx.try_recv() else { break };
+                let (connection, cmd) = match event {
+                    UiEvent::Command { connection, cmd } => (connection, cmd),
+                    UiEvent::Addresses(addrs) => {
+                        st.addrs = addrs;
+                        status_changed = true;
+                        continue;
+                    }
+                };
+                if !net::current_connection().is_some_and(|(active, _)| connection == active) {
+                    continue;
+                }
                 match cmd {
                     UiCmd::Blit { id, x, y, w, h, update, gray, t0 } => {
                         st.host_drew = true;
                         if let Some(r) = blit(st, x, y, w, h, &gray) {
                             mark(&mut dirty, update, r);
                         }
-                        acks.push((id, t0));
+                        acks.push((connection, id, t0));
                     }
                     UiCmd::Clear(update) => {
                         st.host_drew = true;
@@ -350,29 +373,17 @@ extern "C" fn tick() {
                         st.host_drew = true;
                         unsafe { iv().ClearScreen() };
                         dirty.full = true;
-                        publish_info(st);
+                        publish_info(st, Some(connection));
                     }
                     UiCmd::Ping(nonce) => {
                         // Answer after pending draws so ping can be used as a barrier.
                         apply_updates(&dirty);
                         dirty = Dirty::default();
                         flush_acks(&mut acks);
-                        net::send(&DeviceMsg::Pong { nonce });
+                        net::send_to(Some(connection), &DeviceMsg::Pong { nonce });
                     }
-                    UiCmd::SendInfo => publish_info(st),
+                    UiCmd::SendInfo => publish_info(st, Some(connection)),
                     UiCmd::Quit => quit = true,
-                    UiCmd::HostConnected(peer) => {
-                        st.host = Some(peer);
-                        status_changed = true;
-                    }
-                    UiCmd::HostDisconnected => {
-                        st.host = None;
-                        status_changed = true;
-                    }
-                    UiCmd::Addresses(a) => {
-                        st.addrs = a;
-                        status_changed = true;
-                    }
                 }
             }
             apply_updates(&dirty);
@@ -392,7 +403,7 @@ extern "C" fn tick() {
                 let b = unsafe { iv().GetBatteryPower() };
                 if b != st.last_battery {
                     st.last_battery = b;
-                    publish_info(st);
+                    publish_info(st, None);
                 }
                 check_network = true;
             }
@@ -409,9 +420,9 @@ extern "C" fn tick() {
     arm_timer();
 }
 
-fn flush_acks(acks: &mut Vec<(u32, Instant)>) {
-    for (id, t0) in acks.drain(..) {
-        net::send(&DeviceMsg::Ack { id, millis: t0.elapsed().as_millis() as u32 });
+fn flush_acks(acks: &mut Vec<(u64, u32, Instant)>) {
+    for (connection, id, t0) in acks.drain(..) {
+        net::send_to(Some(connection), &DeviceMsg::Ack { id, millis: t0.elapsed().as_millis() as u32 });
     }
 }
 
@@ -461,7 +472,7 @@ fn main() {
     let iv: &'static Inkview = Box::leak(Box::new(inkview::load()));
     let _ = IV.set(iv);
 
-    let (tx, rx) = channel::<UiCmd>();
+    let (tx, rx) = channel::<UiEvent>();
     *RX.lock().unwrap() = Some(rx);
     let mut net_tx = Some(tx);
 
@@ -496,8 +507,8 @@ fn main() {
                 arm_timer();
             }
             Event::Show | Event::Repaint => {
-                let mut g = STATE.lock().unwrap();
-                if let Some(st) = g.as_mut() {
+                let g = STATE.lock().unwrap();
+                if let Some(st) = g.as_ref() {
                     if st.host_drew {
                         repaint_shadow(st);
                         unsafe { iv.FullUpdate() };
@@ -528,4 +539,19 @@ fn main() {
 
 fn touch(kind: TouchKind, x: i32, y: i32) {
     net::send(&DeviceMsg::Touch { kind, x: x as i16, y: y as i16 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Canvas;
+
+    #[test]
+    fn repaint_preserves_shadow_and_respects_framebuffer_stride() {
+        let shadow = [0, 85, 170, 255, 170, 85, 255, 0, 0];
+        let mut pixels = [42; 12];
+        let mut canvas = Canvas { width: 2, height: 2, stride: 6, bpp: 2, addr: pixels.as_mut_ptr() };
+        canvas.repaint(&shadow, 3);
+        assert_eq!(pixels, [0, 0, 85, 85, 42, 42, 255, 255, 170, 170, 42, 42]);
+        assert_eq!(shadow, [0, 85, 170, 255, 170, 85, 255, 0, 0]);
+    }
 }

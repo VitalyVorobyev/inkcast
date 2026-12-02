@@ -1,13 +1,16 @@
 //! Keeps a connection to a device alive (discover → connect → reconnect)
 //! and fans out status/device events as JSON for web clients.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use image::GrayImage;
+use pb_protocol::DeviceInfo;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
-use crate::device::{DeviceEvent, InfoJson, PocketBook};
+use crate::device::{DeviceEvent, InfoJson, PocketBook, UpdateMode};
 use crate::discover;
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +27,22 @@ pub struct Manager {
     current: watch::Sender<Option<PocketBook>>,
     status: watch::Sender<Status>,
     events: broadcast::Sender<String>,
+}
+
+struct SavedScreen {
+    addr: SocketAddr,
+    info: DeviceInfo,
+    image: GrayImage,
+}
+
+impl SavedScreen {
+    fn matches(&self, pb: &PocketBook) -> bool {
+        let info = pb.info();
+        self.addr == pb.addr()
+            && self.info.model == info.model
+            && self.info.orientation == info.orientation
+            && self.image.dimensions() == (info.width as u32, info.height as u32)
+    }
 }
 
 impl Manager {
@@ -68,6 +87,7 @@ impl Manager {
 
     /// Run forever, maintaining the connection.
     pub async fn run(self: Arc<Self>) {
+        let mut saved: Option<SavedScreen> = None;
         loop {
             self.set_state("searching");
             let addr = match discover::resolve(self.target.as_deref(), Duration::from_secs(3)).await {
@@ -87,13 +107,41 @@ impl Manager {
                     continue;
                 }
             };
-            tracing::info!("connected to {} at {addr}", pb.info().model);
             let mut sub = pb.subscribe();
+            if let Some(screen) = saved.as_ref().filter(|screen| screen.matches(&pb)) {
+                self.set_state("restoring screen");
+                // The saved framebuffer already contains the displayed grayscale values.
+                if let Err(e) = pb.show_screen(&screen.image, 255, UpdateMode::Full, true).await {
+                    tracing::warn!("could not restore the screen at {addr}: {e:#}");
+                    pb.disconnect();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            }
+            tracing::info!("connected to {} at {addr}", pb.info().model);
             self.current.send_replace(Some(pb.clone()));
             self.publish_connected(&pb);
 
+            let heartbeat = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if let Err(e) = pb.ping().await {
+                        tracing::warn!("device heartbeat failed: {e:#}");
+                        break;
+                    }
+                }
+            };
+            tokio::pin!(heartbeat);
             loop {
-                match sub.recv().await {
+                let event = tokio::select! {
+                    _ = pb.closed() => break,
+                    _ = &mut heartbeat => {
+                        pb.disconnect();
+                        break;
+                    }
+                    event = sub.recv() => event,
+                };
+                match event {
                     Ok(DeviceEvent::Disconnected) | Err(broadcast::error::RecvError::Closed) => break,
                     Ok(ev) => {
                         if matches!(ev, DeviceEvent::Info(_)) {
@@ -109,6 +157,7 @@ impl Manager {
             tracing::warn!("device disconnected");
             self.current.send_replace(None);
             self.set_state("disconnected");
+            saved = pb.confirmed_screen().await.map(|image| SavedScreen { addr, info: pb.info(), image });
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

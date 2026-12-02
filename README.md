@@ -95,9 +95,27 @@ let mut events = pb.subscribe();       // touch / key / ack events
 
 ## Transport: Wi-Fi now, USB networking if the device allows it
 
-The agent listens on every interface, and its beacon goes out on each one. Any
-IP link works: Wi-Fi on a LAN or the computer's hotspot (no internet needed),
-or USB networking.
+By default the agent listens on every IPv4 interface and broadcasts discovery
+beacons. It can use Wi-Fi on a LAN or the computer's hotspot (no internet
+needed), or USB networking.
+
+For an i.MX 95 deployment, put the board and reader on a private network. On
+the reader's USB volume, create `applications/pbscreen-host.txt` containing only
+the i.MX 95's reader-facing IPv4 address, then restart `pbscreen`. Use a static
+address or DHCP reservation for the board. With the file in place, the reader
+accepts commands from that address and sends discovery beacons directly to it.
+An unreadable or invalid file disables the listener and logs the error in
+`pbscreen.log`. With no file, ordinary LAN discovery and first connections
+remain available. This is IP filtering on a trusted network.
+
+Run `pb --device <reader-ip> serve` on the i.MX 95 and use its default loopback
+address for the generic display API. The deployment's target-selection service
+can call that API locally and expose its own address to external services.
+During a dropped connection, `pb serve` keeps the last confirmed e-ink image
+in memory. It sends a full refresh before reporting connected again when the
+reader's address, model, screen size, and orientation match. A frame
+acknowledgment confirms agent processing. Measure panel settling on the actual
+reader if a camera trigger depends on the displayed image.
 
 Stock PB970 firmware only offers USB mass storage. To check whether a USB
 Ethernet (CDC-ECM) gadget can be enabled, for example after rooting:
